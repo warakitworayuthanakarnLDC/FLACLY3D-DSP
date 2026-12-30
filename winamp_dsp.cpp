@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <vector>
 
 // --- Winamp DSP v2 ABI Definitions ---
 struct winampDSPModule {
@@ -34,8 +35,159 @@ struct winampDSPHeader {
     winampDSPModule* (*getModule)(int which);
 };
 
+// --- Allocation-Free Stereo-Linked Lookahead Peak Limiter ---
+// Delays audio by L samples, tracks the sliding-window minimum required gain
+// over [n - L, n] with a pre-allocated monotonic deque, then smooths gain with
+// an exact L-sample boxcar attack ramp. Mathematically guarantees zero overshoot
+// above ceiling, smooth ramp-down on rising bass crests, and exact unity bypass
+// when all peaks in the window stay <= ceiling.
+class LookaheadLimiter {
+public:
+    explicit LookaheadLimiter(double sample_rate = 44100.0,
+                              double ceiling = 0.985,
+                              double lookahead_sec = 0.005,
+                              double release_sec = 0.150)
+        : ceiling_(ceiling),
+          lookahead_(std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(sample_rate * lookahead_sec)))),
+          release_coeff_(std::exp(-1.0 / std::max(1.0, sample_rate * release_sec))),
+          delay_l_(lookahead_, 0.0),
+          delay_r_(lookahead_, 0.0),
+          dq_idx_(lookahead_ + 2, 0),
+          dq_val_(lookahead_ + 2, 1.0),
+          dq_cap_(lookahead_ + 2),
+          box_buf_(lookahead_, 1.0),
+          box_sum_(static_cast<double>(lookahead_)) {}
+
+    void reset() noexcept {
+        std::fill(delay_l_.begin(), delay_l_.end(), 0.0);
+        std::fill(delay_r_.begin(), delay_r_.end(), 0.0);
+        delay_pos_ = 0;
+
+        dq_head_ = 0;
+        dq_tail_ = 0;
+        dq_size_ = 0;
+
+        std::fill(box_buf_.begin(), box_buf_.end(), 1.0);
+        box_pos_ = 0;
+        box_sum_ = static_cast<double>(lookahead_);
+        box_active_ = 0;
+
+        g_env_ = 1.0;
+        sample_idx_ = 0;
+    }
+
+    bool is_unity() const noexcept {
+        return box_active_ == 0 && g_env_ >= 1.0 && dq_size_ == 0;
+    }
+
+    StereoFrame process(double left, double right, bool bypass) noexcept {
+        // 1. Read delayed frame (delayed by exact lookahead_ samples) and push current frame
+        const double delayed_l = delay_l_[delay_pos_];
+        const double delayed_r = delay_r_[delay_pos_];
+        delay_l_[delay_pos_] = left;
+        delay_r_[delay_pos_] = right;
+        if (++delay_pos_ == lookahead_) delay_pos_ = 0;
+
+        // 2. Compute required attenuation for the incoming sample
+        const double peak = std::max(std::abs(left), std::abs(right));
+        const double req = (!bypass && peak > ceiling_) ? (ceiling_ / peak) : 1.0;
+
+        // 3. Sliding-window minimum over [sample_idx_ - lookahead_, sample_idx_]
+        // Pop expired indices from front
+        while (dq_size_ > 0) {
+            const std::uint64_t front_idx = dq_idx_[dq_head_];
+            if (sample_idx_ > lookahead_ && front_idx < sample_idx_ - lookahead_) {
+                if (++dq_head_ == dq_cap_) dq_head_ = 0;
+                --dq_size_;
+            } else {
+                break;
+            }
+        }
+
+        // Only store values strictly below 1.0; empty deque implies min == 1.0
+        if (req < 1.0) {
+            while (dq_size_ > 0) {
+                const std::size_t back = (dq_tail_ == 0) ? (dq_cap_ - 1) : (dq_tail_ - 1);
+                if (dq_val_[back] >= req) {
+                    dq_tail_ = back;
+                    --dq_size_;
+                } else {
+                    break;
+                }
+            }
+            dq_idx_[dq_tail_] = sample_idx_;
+            dq_val_[dq_tail_] = req;
+            if (++dq_tail_ == dq_cap_) dq_tail_ = 0;
+            ++dq_size_;
+        }
+
+        const double win_min = (dq_size_ > 0) ? dq_val_[dq_head_] : 1.0;
+        ++sample_idx_;
+
+        // 4. Instant lookahead hold + smooth exponential release
+        if (win_min < g_env_) {
+            g_env_ = win_min;
+        } else {
+            g_env_ = g_env_ * release_coeff_ + win_min * (1.0 - release_coeff_);
+            if (win_min >= 1.0 && g_env_ > 0.9999995) {
+                g_env_ = 1.0;
+            }
+        }
+
+        // 5. Exact lookahead_-sample boxcar smoother -> smooth attack ramp, zero overshoot
+        const double old_val = box_buf_[box_pos_];
+        const double new_val = g_env_;
+        if (old_val < 1.0) --box_active_;
+        if (new_val < 1.0) ++box_active_;
+        box_buf_[box_pos_] = new_val;
+        if (++box_pos_ == lookahead_) box_pos_ = 0;
+
+        if (box_active_ == 0) {
+            box_sum_ = static_cast<double>(lookahead_);
+            return { delayed_l, delayed_r };
+        }
+
+        box_sum_ += (new_val - old_val);
+        double gain = box_sum_ / static_cast<double>(lookahead_);
+        gain = std::clamp(gain, 0.0, 1.0);
+
+        return { delayed_l * gain, delayed_r * gain };
+    }
+
+private:
+    double ceiling_;
+    std::size_t lookahead_;
+    double release_coeff_;
+
+    std::vector<double> delay_l_;
+    std::vector<double> delay_r_;
+    std::size_t delay_pos_{0};
+
+    std::vector<std::uint64_t> dq_idx_;
+    std::vector<double> dq_val_;
+    std::size_t dq_cap_;
+    std::size_t dq_head_{0};
+    std::size_t dq_tail_{0};
+    std::size_t dq_size_{0};
+
+    std::vector<double> box_buf_;
+    std::size_t box_pos_{0};
+    double box_sum_;
+    std::size_t box_active_{0};
+
+    double g_env_{1.0};
+    std::uint64_t sample_idx_{0};
+};
+
 // --- Thread-Safe Plugin State ---
+static constexpr double kMaxSideGain = 3.0;
+static constexpr double kCrossoverHz = 120.0;
+static constexpr double kLimiterCeiling = 0.985; // Just under 0 dBFS
+
 static std::unique_ptr<StereoEngine> g_engine;
+static std::unique_ptr<LookaheadLimiter> g_limiter;
+static std::unique_ptr<TpdfDither> g_dither_l;
+static std::unique_ptr<TpdfDither> g_dither_r;
 static int g_current_srate = 0;
 static int g_current_bps = 0;
 static std::atomic<double> g_width_percent{25.0};
@@ -43,24 +195,29 @@ static HWND g_config_hwnd = nullptr;
 static HWND g_slider_hwnd = nullptr;
 static HWND g_label_hwnd  = nullptr;
 
-// Fast, transparent peak-tracking gain reducer (zero pumping, zero clipping)
-static double g_env = 1.0;
+// Scale FIR tap count with sample rate (~46 ms kernel / ~23 ms group delay)
+// so the 120 Hz bass-protection crossover stays tight across 44.1 / 48 / 96 / 192 kHz.
+static std::size_t choose_fir_taps(double sample_rate) {
+    const double sr = std::clamp(sample_rate, 8000.0, 384000.0);
+    std::size_t taps = static_cast<std::size_t>(std::lround(sr * (2047.0 / 44100.0)));
+    taps = std::clamp<std::size_t>(taps, 511, 8191);
+    if (taps % 2 == 0) ++taps;
+    return taps;
+}
 
-static inline StereoFrame transparent_limit_stereo(double left, double right, double sample_rate) {
-    const double peak = std::max(std::abs(left), std::abs(right));
-    constexpr double ceiling = 0.985; // Just under 0 dBFS
+static void init_dsp(int srate, int bps) {
+    const double sr = static_cast<double>(srate);
+    const int safe_bps = (bps == 16 || bps == 24) ? bps : 24;
+    const double width = g_width_percent.load(std::memory_order_relaxed);
 
-    // Instant attack if peak exceeds ceiling, smooth ~150 ms release
-    const double release_coeff = std::exp(-1.0 / (0.150 * sample_rate));
-    const double target_gain = (peak > ceiling) ? (ceiling / peak) : 1.0;
-
-    if (target_gain < g_env) {
-        g_env = target_gain; // Instant catch — zero hard clipping
-    } else {
-        g_env = g_env * release_coeff + target_gain * (1.0 - release_coeff);
-    }
-
-    return { left * g_env, right * g_env };
+    g_engine = std::make_unique<StereoEngine>(
+        sr, width, kCrossoverHz, choose_fir_taps(sr), safe_bps, kMaxSideGain
+    );
+    g_limiter = std::make_unique<LookaheadLimiter>(sr, kLimiterCeiling, 0.005, 0.150);
+    g_dither_l = std::make_unique<TpdfDither>(safe_bps, 0x9E3779B97F4A7C15ULL);
+    g_dither_r = std::make_unique<TpdfDither>(safe_bps, 0xD1B54A32D192ED03ULL);
+    g_current_srate = srate;
+    g_current_bps = bps;
 }
 
 // Helper: unpack/pack 24-bit little-endian signed int
@@ -81,7 +238,7 @@ static inline void write_int24(std::uint8_t* p, std::int32_t v) {
 // Map 0-100% slider to an unmistakable Side gain factor (k = 1.0 to 3.0)
 static inline double calc_side_gain(double width_percent) {
     const double p = std::clamp(width_percent, 0.0, 100.0) / 100.0;
-    return 1.0 + p * 2.0; // 0% -> 1.0x, 25% -> 1.5x (+3.5 dB), 100% -> 3.0x (+9.5 dB)
+    return 1.0 + p * (kMaxSideGain - 1.0); // 0% -> 1.0x, 25% -> 1.5x (+3.5 dB), 100% -> 3.0x (+9.5 dB)
 }
 
 static void update_label(int pos) {
@@ -144,10 +301,7 @@ static LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 static int Init(winampDSPModule* this_mod) {
     (void)this_mod;
-    g_engine = std::make_unique<StereoEngine>(44100.0, 0.0, 120.0, 511, 24);
-    g_current_srate = 44100;
-    g_current_bps = 24;
-    g_env = 1.0;
+    init_dsp(44100, 24);
     return 0;
 }
 
@@ -176,75 +330,65 @@ static void Config(winampDSPModule* this_mod) {
     );
 }
 
-// Helper: process one normalized f64 stereo pair with extra width range
-static inline StereoFrame process_pair(double l, double r, double extra_side_boost) {
-    const StereoFrame out = g_engine->process_frame_f64(l, r);
-
-    const double inv_sqrt2 = 0.7071067811865475244;
-    const double mid  = (out.left + out.right) * inv_sqrt2;
-    const double side = (out.left - out.right) * inv_sqrt2 * extra_side_boost;
-
-    return {
-        (mid + side) * inv_sqrt2,
-        (mid - side) * inv_sqrt2
-    };
-}
-
 static int ModifySamples(winampDSPModule* this_mod, short int* samples, int numsamples, int bps, int nch, int srate) {
     (void)this_mod;
-    if (!samples || numsamples <= 0 || nch != 2) {
+    if (!samples || numsamples <= 0 || nch != 2 || srate <= 0) {
         return numsamples;
     }
 
-    if (!g_engine || srate != g_current_srate || bps != g_current_bps) {
-        const int safe_bps = (bps == 16 || bps == 24) ? bps : 24;
-        g_engine = std::make_unique<StereoEngine>(
-            static_cast<double>(srate), 0.0, 120.0, 511, safe_bps
-        );
-        g_current_srate = srate;
-        g_current_bps = bps;
-        g_env = 1.0;
+    if (!g_engine || !g_limiter || !g_dither_l || !g_dither_r ||
+        srate != g_current_srate || bps != g_current_bps) {
+        init_dsp(srate, bps);
     }
 
-    g_engine->set_width_percent(0.0);
-    const double side_boost = calc_side_gain(g_width_percent.load());
-    const double sr = static_cast<double>(srate);
-
-    // -3.0 dB internal breathing room before transparent peak limiting
-    constexpr double kInputHeadroom = 0.7079457843841379; // 10^(-3.0 / 20)
+    const double width = std::clamp(g_width_percent.load(std::memory_order_relaxed), 0.0, 100.0);
+    g_engine->set_width_percent(width);
+    const bool bypass_limiter = (width <= 0.0);
 
     if (bps == 16) {
         constexpr double kNorm16 = 1.0 / 32768.0;
         for (int i = 0; i < numsamples; ++i) {
-            const double l = static_cast<double>(samples[i * 2]) * kNorm16 * kInputHeadroom;
-            const double r = static_cast<double>(samples[i * 2 + 1]) * kNorm16 * kInputHeadroom;
-            const StereoFrame widened = process_pair(l, r, side_boost);
-            const StereoFrame limited = transparent_limit_stereo(widened.left, widened.right, sr);
-            samples[i * 2]     = static_cast<short int>(std::lround(std::clamp(limited.left, -1.0, 1.0) * 32767.0));
-            samples[i * 2 + 1] = static_cast<short int>(std::lround(std::clamp(limited.right, -1.0, 1.0) * 32767.0));
+            const double l = static_cast<double>(samples[i * 2]) * kNorm16;
+            const double r = static_cast<double>(samples[i * 2 + 1]) * kNorm16;
+            const StereoFrame widened = g_engine->process_frame_f64(l, r);
+            const bool exact_bypass = bypass_limiter && g_limiter->is_unity();
+            const StereoFrame limited = g_limiter->process(widened.left, widened.right, bypass_limiter);
+            if (exact_bypass && g_limiter->is_unity()) {
+                samples[i * 2]     = static_cast<short int>(std::clamp(std::lround(limited.left * 32768.0), -32768L, 32767L));
+                samples[i * 2 + 1] = static_cast<short int>(std::clamp(std::lround(limited.right * 32768.0), -32768L, 32767L));
+            } else {
+                samples[i * 2]     = static_cast<short int>(g_dither_l->quantize_sample(limited.left));
+                samples[i * 2 + 1] = static_cast<short int>(g_dither_r->quantize_sample(limited.right));
+            }
         }
     } else if (bps == 24) {
         constexpr double kNorm24 = 1.0 / 8388608.0;
         auto* bytes = reinterpret_cast<std::uint8_t*>(samples);
         for (int i = 0; i < numsamples; ++i) {
             std::uint8_t* frame = bytes + (i * 6);
-            const double l = static_cast<double>(read_int24(frame)) * kNorm24 * kInputHeadroom;
-            const double r = static_cast<double>(read_int24(frame + 3)) * kNorm24 * kInputHeadroom;
-            const StereoFrame widened = process_pair(l, r, side_boost);
-            const StereoFrame limited = transparent_limit_stereo(widened.left, widened.right, sr);
-            write_int24(frame,     static_cast<std::int32_t>(std::lround(std::clamp(limited.left, -1.0, 1.0) * 8388607.0)));
-            write_int24(frame + 3, static_cast<std::int32_t>(std::lround(std::clamp(limited.right, -1.0, 1.0) * 8388607.0)));
+            const double l = static_cast<double>(read_int24(frame)) * kNorm24;
+            const double r = static_cast<double>(read_int24(frame + 3)) * kNorm24;
+            const StereoFrame widened = g_engine->process_frame_f64(l, r);
+            const bool exact_bypass = bypass_limiter && g_limiter->is_unity();
+            const StereoFrame limited = g_limiter->process(widened.left, widened.right, bypass_limiter);
+            if (exact_bypass && g_limiter->is_unity()) {
+                write_int24(frame,     static_cast<std::int32_t>(std::clamp(std::llround(limited.left * 8388608.0), -8388608LL, 8388607LL)));
+                write_int24(frame + 3, static_cast<std::int32_t>(std::clamp(std::llround(limited.right * 8388608.0), -8388608LL, 8388607LL)));
+            } else {
+                write_int24(frame,     g_dither_l->quantize_sample(limited.left));
+                write_int24(frame + 3, g_dither_r->quantize_sample(limited.right));
+            }
         }
     } else if (bps == 32) {
         constexpr double kNorm32 = 1.0 / 2147483648.0;
         auto* ibuf = reinterpret_cast<std::int32_t*>(samples);
         for (int i = 0; i < numsamples; ++i) {
-            const double l = static_cast<double>(ibuf[i * 2]) * kNorm32 * kInputHeadroom;
-            const double r = static_cast<double>(ibuf[i * 2 + 1]) * kNorm32 * kInputHeadroom;
-            const StereoFrame widened = process_pair(l, r, side_boost);
-            const StereoFrame limited = transparent_limit_stereo(widened.left, widened.right, sr);
-            ibuf[i * 2]     = static_cast<std::int32_t>(std::llround(std::clamp(limited.left, -1.0, 1.0) * 2147483647.0));
-            ibuf[i * 2 + 1] = static_cast<std::int32_t>(std::llround(std::clamp(limited.right, -1.0, 1.0) * 2147483647.0));
+            const double l = static_cast<double>(ibuf[i * 2]) * kNorm32;
+            const double r = static_cast<double>(ibuf[i * 2 + 1]) * kNorm32;
+            const StereoFrame widened = g_engine->process_frame_f64(l, r);
+            const StereoFrame limited = g_limiter->process(widened.left, widened.right, bypass_limiter);
+            ibuf[i * 2]     = static_cast<std::int32_t>(std::clamp(std::llround(limited.left * 2147483648.0), -2147483648LL, 2147483647LL));
+            ibuf[i * 2 + 1] = static_cast<std::int32_t>(std::clamp(std::llround(limited.right * 2147483648.0), -2147483648LL, 2147483647LL));
         }
     }
 
@@ -258,6 +402,9 @@ static void Quit(winampDSPModule* this_mod) {
         g_config_hwnd = nullptr;
     }
     g_engine.reset();
+    g_limiter.reset();
+    g_dither_l.reset();
+    g_dither_r.reset();
 }
 
 static winampDSPModule g_module = {

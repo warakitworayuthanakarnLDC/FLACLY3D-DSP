@@ -19,7 +19,8 @@ public:
                  double width_percent = 25.0,
                  double cutoff_hz = 120.0,
                  std::size_t fir_taps = 511,
-                 int output_bit_depth = 24);
+                 int output_bit_depth = 24,
+                 double k_max = 2.0);
 
     // Update the 0-100% slider live
     void set_width_percent(double width_percent) noexcept;

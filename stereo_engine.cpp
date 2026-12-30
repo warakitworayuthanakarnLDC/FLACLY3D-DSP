@@ -6,8 +6,9 @@ StereoEngine::StereoEngine(double sample_rate,
                            double width_percent,
                            double cutoff_hz,
                            std::size_t fir_taps,
-                           int output_bit_depth)
-    : matrix_(width_percent),
+                           int output_bit_depth,
+                           double k_max)
+    : matrix_(width_percent, k_max),
       side_crossover_(sample_rate, cutoff_hz, fir_taps),
       dither_l_(output_bit_depth, 0x9E3779B97F4A7C15ULL),
       dither_r_(output_bit_depth, 0xD1B54A32D192ED03ULL), // Independent seed for R
